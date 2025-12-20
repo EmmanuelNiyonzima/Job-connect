@@ -15,13 +15,19 @@ export const MOCK_USERS: User[] = [
     name: 'Jean-Claude Niyomugabo',
     email: 'jc@example.rw',
     isVerified: true,
+    // Fix: Added missing major, gpa, and isOnboarded properties to satisfied StudentProfile interface
     profile: {
       university: 'University of Rwanda',
       degree: 'Computer Science',
+      major: 'Software Engineering',
+      gpa: '3.8/4.0',
       skills: ['React', 'TypeScript', 'Node.js', 'English Proficiency'],
       bio: 'Aspiring software engineer passionate about building community solutions.',
       videoIntroUrl: 'https://youtube.com/watch?v=example',
-      gradYear: 2024
+      gradYear: 2024,
+      isOnboarded: true,
+      // Fix: Added missing status property to satisfy the StudentProfile interface
+      status: 'verified'
     }
   },
   {
@@ -30,12 +36,18 @@ export const MOCK_USERS: User[] = [
     name: 'Divine Uwase',
     email: 'divine@example.rw',
     isVerified: false,
+    // Fix: Added missing major, gpa, and isOnboarded properties to satisfied StudentProfile interface
     profile: {
       university: 'Kigali Independent University',
       degree: 'Business Administration',
+      major: 'Logistics',
+      gpa: '3.5/4.0',
       skills: ['Project Management', 'Market Research', 'Kinyarwanda'],
       bio: 'Detailed oriented business graduate looking for growth in logistics.',
-      gradYear: 2023
+      gradYear: 2023,
+      isOnboarded: false,
+      // Fix: Added missing status property to satisfy the StudentProfile interface
+      status: 'pending_verification'
     }
   },
   {

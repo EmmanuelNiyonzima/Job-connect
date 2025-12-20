@@ -1,13 +1,27 @@
 
 export type UserRole = 'student' | 'sme' | 'admin' | 'guest';
 
+export interface InterviewRecording {
+  question: string;
+  videoUrl?: string; // Mock URL for demo
+  timestamp: string;
+}
+
 export interface StudentProfile {
   university: string;
   degree: string;
+  major: string;
+  gpa: string;
   skills: string[];
   videoIntroUrl?: string;
   bio: string;
   gradYear: number;
+  aiGrade?: string; // e.g., "A+", "B"
+  interviewScore?: number; // 0-100
+  interviewFeedback?: string;
+  isOnboarded: boolean;
+  recordings?: InterviewRecording[];
+  status: 'pending_verification' | 'verified' | 'rejected';
 }
 
 export interface CompanyDetails {
@@ -38,6 +52,7 @@ export interface Job {
   description: string;
   postedAt: string;
   tags: string[];
+  customQuestions?: string[];
 }
 
 export interface Application {
@@ -46,4 +61,7 @@ export interface Application {
   studentId: string;
   status: 'applied' | 'shortlisted' | 'interview' | 'rejected';
   appliedAt: string;
+  answers?: Record<string, string>;
+  aiMatchScore?: number;
+  aiMatchAnalysis?: string;
 }

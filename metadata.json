@@ -2,6 +2,7 @@
   "name": "Job Connect Rwanda",
   "description": "A verified talent pipeline connecting Rwandan university students with SMEs, featuring skill verification and digital portfolios.",
   "requestFramePermissions": [
-    "camera"
+    "camera",
+    "microphone"
   ]
 }

@@ -1,5 +1,5 @@
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Briefcase, 
   Users, 
@@ -15,13 +15,60 @@ import {
   MapPin,
   Clock,
   LogOut,
-  Sparkles
+  Sparkles,
+  MessageSquare,
+  Send,
+  Loader2,
+  GraduationCap,
+  Award,
+  Zap,
+  Camera,
+  Video,
+  Info,
+  Lock,
+  Search,
+  BrainCircuit,
+  Target,
+  Volume2,
+  Mic,
+  Play,
+  Settings,
+  Shield
 } from 'lucide-react';
-import { User, Job, UserRole, Application } from './types';
+import { User, Job, UserRole, Application, StudentProfile, CompanyDetails, InterviewRecording } from './types';
 import { MOCK_USERS, MOCK_JOBS } from './constants';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, Type, Modality } from '@google/genai';
 
-// --- Global Context Mocking ---
+// --- Helpers for TTS Audio ---
+function decode(base64: string) {
+  const binaryString = atob(base64);
+  const len = binaryString.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function decodeAudioData(
+  data: Uint8Array,
+  ctx: AudioContext,
+  sampleRate: number,
+  numChannels: number,
+): Promise<AudioBuffer> {
+  const dataInt16 = new Int16Array(data.buffer);
+  const frameCount = dataInt16.length / numChannels;
+  const buffer = ctx.createBuffer(numChannels, frameCount, sampleRate);
+  for (let channel = 0; channel < numChannels; channel++) {
+    const channelData = buffer.getChannelData(channel);
+    for (let i = 0; i < frameCount; i++) {
+      channelData[i] = dataInt16[i * numChannels + channel] / 32768.0;
+    }
+  }
+  return buffer;
+}
+
+// --- Global Context ---
 const AppContext = React.createContext<{
   currentUser: User | null;
   setCurrentUser: (u: User | null) => void;
@@ -35,21 +82,431 @@ const AppContext = React.createContext<{
   setView: (v: string) => void;
 } | null>(null);
 
-// --- Components ---
+// --- UI Components ---
 
-const Badge: React.FC<{ label: string; verified?: boolean }> = ({ label, verified }) => (
-  <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${
-    verified ? 'bg-green-100 text-green-800' : 'bg-blue-100 text-blue-800'
-  }`}>
-    {verified && <CheckCircle2 className="w-3 h-3 mr-1" />}
-    {label}
-  </span>
-);
+const Badge: React.FC<{ label: string; verified?: boolean; variant?: 'blue' | 'green' | 'amber' | 'purple' | 'red' }> = ({ label, verified, variant = 'blue' }) => {
+  const styles = {
+    blue: 'bg-blue-100 text-blue-800',
+    green: 'bg-green-100 text-green-800',
+    amber: 'bg-amber-100 text-amber-800',
+    purple: 'bg-purple-100 text-purple-800',
+    red: 'bg-red-100 text-red-800',
+  };
+  return (
+    <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${styles[variant]}`}>
+      {verified && <CheckCircle2 className="w-3 h-3 mr-1" />}
+      {label}
+    </span>
+  );
+};
+
+// --- Student Assessment with Audio & Timer ---
+
+const StudentAssessment: React.FC = () => {
+  const context = React.useContext(AppContext);
+  const [step, setStep] = useState<'major' | 'camera' | 'interview' | 'results'>('major');
+  const [loading, setLoading] = useState(false);
+  const [question, setQuestion] = useState('');
+  const [timer, setTimer] = useState(60);
+  const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
+  const [recordings, setRecordings] = useState<InterviewRecording[]>([]);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  // Fix: Replaced NodeJS.Timeout with number for standard browser environment compatibility
+  const timerRef = useRef<number | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+
+  if (!context || !context.currentUser) return null;
+  const { currentUser, setCurrentUser, setUsers } = context;
+
+  useEffect(() => {
+    if (step === 'camera' || step === 'interview') {
+      navigator.mediaDevices.getUserMedia({ video: true, audio: true })
+        .then(stream => {
+          if (videoRef.current) videoRef.current.srcObject = stream;
+        })
+        .catch(err => {
+          console.error("Access denied", err);
+          alert("Camera and Mic access required.");
+        });
+    }
+    return () => {
+      if (videoRef.current?.srcObject) {
+        (videoRef.current.srcObject as MediaStream).getTracks().forEach(t => t.stop());
+      }
+      if (timerRef.current) clearInterval(timerRef.current);
+    };
+  }, [step]);
+
+  const speakQuestion = async (text: string) => {
+    try {
+      const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+      const response = await ai.models.generateContent({
+        model: "gemini-2.5-flash-preview-tts",
+        contents: [{ parts: [{ text: `Say clearly: ${text}` }] }],
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } },
+          },
+        },
+      });
+
+      const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (base64Audio) {
+        if (!audioContextRef.current) {
+          audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
+        }
+        const ctx = audioContextRef.current;
+        const audioBuffer = await decodeAudioData(decode(base64Audio), ctx, 24000, 1);
+        const source = ctx.createBufferSource();
+        source.buffer = audioBuffer;
+        source.connect(ctx.destination);
+        source.start();
+        return new Promise(resolve => {
+          source.onended = resolve;
+        });
+      }
+    } catch (e) {
+      console.error("TTS failed", e);
+    }
+  };
+
+  const startInterview = async () => {
+    setStep('interview');
+    await nextQuestion(0);
+  };
+
+  const nextQuestion = async (index: number) => {
+    if (index >= 5) {
+      finalizeInterview();
+      return;
+    }
+    
+    setLoading(true);
+    setTimer(60);
+    if (timerRef.current) clearInterval(timerRef.current);
+
+    try {
+      const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+      const prompt = index < 3 
+        ? `Generate 1 technical question for a student in ${currentUser.profile?.major}. No more than 15 words.`
+        : `Generate 1 behavioral career question. No more than 15 words.`;
+      
+      const response = await ai.models.generateContent({ 
+        model: 'gemini-3-flash-preview', 
+        contents: prompt 
+      });
+      const qText = response.text || "Tell us about your background.";
+      setQuestion(qText);
+      setLoading(false);
+
+      // Speak then start timer
+      await speakQuestion(qText);
+      
+      // Fix: Used window.setInterval and cast it to number to avoid NodeJS.Timeout mismatch
+      timerRef.current = window.setInterval(() => {
+        setTimer(prev => {
+          if (prev <= 1) {
+            handleNextManual();
+            return 60;
+          }
+          return prev - 1;
+        });
+      }, 1000) as unknown as number;
+
+    } catch (e) {
+      setQuestion("Please describe your academic achievements.");
+      setLoading(false);
+    }
+  };
+
+  const handleNextManual = () => {
+    const newRecord: InterviewRecording = {
+      question,
+      timestamp: new Date().toISOString(),
+      videoUrl: "MOCK_VIDEO_URL" // In real app, we'd save the MediaRecorder blob
+    };
+    const updatedRecordings = [...recordings, newRecord];
+    setRecordings(updatedRecordings);
+    
+    const nextIdx = currentQuestionIndex + 1;
+    setCurrentQuestionIndex(nextIdx);
+    nextQuestion(nextIdx);
+  };
+
+  const finalizeInterview = async () => {
+    setStep('results');
+    setLoading(true);
+    if (timerRef.current) clearInterval(timerRef.current);
+
+    try {
+      const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+      const prompt = `Grade this candidate based on their major: ${currentUser.profile?.major}. 
+      They completed 5 video questions. Simulate a review.
+      Return JSON: { grade: "A-F", score: 0-100, feedback: "text" }`;
+      
+      const response = await ai.models.generateContent({ 
+        model: 'gemini-3-flash-preview', 
+        contents: prompt,
+        config: { 
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              grade: { type: Type.STRING },
+              score: { type: Type.NUMBER },
+              feedback: { type: Type.STRING }
+            }
+          }
+        }
+      });
+
+      const result = JSON.parse(response.text || "{}");
+      const finalUser: User = {
+        ...currentUser,
+        isVerified: false, // Wait for admin
+        profile: {
+          ...currentUser.profile!,
+          aiGrade: result.grade || 'B',
+          interviewScore: result.score || 70,
+          interviewFeedback: result.feedback || "Pending human review.",
+          isOnboarded: true,
+          status: 'pending_verification',
+          recordings
+        }
+      };
+      setCurrentUser(finalUser);
+      setUsers(prev => prev.map(u => u.uid === finalUser.uid ? finalUser : u));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="max-w-5xl mx-auto py-12 px-4 h-full">
+      {step === 'major' && (
+        <div className="bg-white p-10 rounded-3xl shadow-xl border border-gray-100 max-w-xl mx-auto">
+          <h2 className="text-2xl font-bold mb-6">Profile Details</h2>
+          <form onSubmit={(e) => {
+            e.preventDefault();
+            const fd = new FormData(e.currentTarget);
+            setCurrentUser({
+              ...currentUser,
+              profile: {
+                ...currentUser.profile!,
+                university: fd.get('university') as string,
+                major: fd.get('major') as string,
+                gpa: fd.get('gpa') as string,
+              }
+            });
+            setStep('camera');
+          }} className="space-y-4">
+            <input required name="university" placeholder="University Name" className="w-full p-4 bg-gray-50 rounded-xl" />
+            <input required name="major" placeholder="Major (e.g. Computer Science)" className="w-full p-4 bg-gray-50 rounded-xl" />
+            <input required name="gpa" placeholder="Current GPA" className="w-full p-4 bg-gray-50 rounded-xl" />
+            <button className="w-full py-4 bg-blue-600 text-white font-bold rounded-2xl">Start Verification</button>
+          </form>
+        </div>
+      )}
+
+      {step === 'camera' && (
+        <div className="bg-white p-10 rounded-3xl shadow-xl border border-gray-100 text-center max-w-2xl mx-auto">
+           <video ref={videoRef} autoPlay playsInline muted className="w-full aspect-video bg-black rounded-2xl mb-8 object-cover" />
+           <h2 className="text-2xl font-bold mb-2">Voice & Video Check</h2>
+           <p className="text-gray-500 mb-8">AI will speak the questions. You have 1 minute to answer each by speaking to the camera.</p>
+           <button onClick={startInterview} className="w-full py-4 bg-blue-600 text-white font-bold rounded-2xl">I'm Ready</button>
+        </div>
+      )}
+
+      {step === 'interview' && (
+        <div className="relative h-[80vh] w-full bg-black rounded-[40px] overflow-hidden shadow-2xl border-8 border-gray-900">
+           <video ref={videoRef} autoPlay playsInline muted className="absolute inset-0 w-full h-full object-cover opacity-60" />
+           
+           <div className="absolute inset-0 bg-gradient-to-t from-black via-transparent to-black/40 p-12 flex flex-col justify-between">
+              <div className="flex justify-between items-start">
+                 <div className="flex items-center gap-4">
+                    <div className="w-3 h-3 bg-red-600 rounded-full animate-pulse shadow-[0_0_10px_rgba(220,38,38,0.8)]" />
+                    <span className="text-white font-black tracking-widest text-xs uppercase">Live Verification: {currentQuestionIndex + 1}/5</span>
+                 </div>
+                 <div className={`text-4xl font-black ${timer < 10 ? 'text-red-500' : 'text-white'}`}>
+                    00:{timer < 10 ? `0${timer}` : timer}
+                 </div>
+              </div>
+
+              <div className="max-w-3xl">
+                 {loading ? (
+                    <div className="flex items-center gap-3 text-blue-400 font-bold">
+                       <Loader2 className="animate-spin" /> Tailoring next challenge...
+                    </div>
+                 ) : (
+                    <div className="space-y-4 animate-in fade-in slide-in-from-bottom-8 duration-700">
+                       <div className="flex items-center gap-2 text-blue-400">
+                          <Volume2 className="w-6 h-6" />
+                          <span className="text-xs font-black uppercase tracking-widest">AI is speaking...</span>
+                       </div>
+                       <h2 className="text-4xl md:text-5xl font-black text-white leading-tight drop-shadow-lg">
+                          {question}
+                       </h2>
+                    </div>
+                 )}
+              </div>
+
+              <div className="flex justify-between items-center">
+                 <div className="flex items-center gap-3 text-white/60">
+                    <Mic className="w-5 h-5" />
+                    <span className="text-sm font-medium">Recording audio & visual cues...</span>
+                 </div>
+                 <button 
+                  onClick={handleNextManual}
+                  disabled={loading}
+                  className="bg-white/10 hover:bg-white/20 backdrop-blur-md text-white px-8 py-3 rounded-full font-bold transition flex items-center gap-2"
+                 >
+                    Next Question <ChevronRight className="w-4 h-4" />
+                 </button>
+              </div>
+           </div>
+        </div>
+      )}
+
+      {step === 'results' && (
+        <div className="bg-white p-12 rounded-[40px] shadow-2xl text-center max-w-2xl mx-auto">
+           <div className="w-20 h-20 bg-amber-100 text-amber-600 rounded-full flex items-center justify-center mx-auto mb-6">
+              <Clock className="w-10 h-10" />
+           </div>
+           <h2 className="text-3xl font-black mb-2">Assessment Completed</h2>
+           <p className="text-gray-500 mb-8">AI has provided an initial grade of <span className="text-blue-600 font-bold">{currentUser.profile?.aiGrade}</span>. Your interview is now queued for human verification by an Admin.</p>
+           <button onClick={() => context.setView('dashboard')} className="w-full py-4 bg-gray-900 text-white font-bold rounded-2xl">Return to Portal</button>
+        </div>
+      )}
+    </div>
+  );
+};
+
+// --- Admin Dashboard ---
+
+const AdminDashboard: React.FC = () => {
+  const context = React.useContext(AppContext);
+  const [reviewingUser, setReviewingUser] = useState<User | null>(null);
+
+  if (!context) return null;
+  const { users, setUsers } = context;
+
+  const pendingUsers = users.filter(u => u.role === 'student' && u.profile?.status === 'pending_verification');
+
+  const handleVerify = (status: 'verified' | 'rejected') => {
+    if (!reviewingUser) return;
+    const updatedUser = {
+      ...reviewingUser,
+      isVerified: status === 'verified',
+      profile: { ...reviewingUser.profile!, status }
+    };
+    setUsers(prev => prev.map(u => u.uid === reviewingUser.uid ? updatedUser : u));
+    setReviewingUser(null);
+  };
+
+  return (
+    <div className="max-w-6xl mx-auto py-12 px-4">
+      <div className="flex items-center gap-4 mb-10">
+         <div className="bg-slate-900 p-3 rounded-2xl">
+            <Shield className="text-white w-8 h-8" />
+         </div>
+         <div>
+            <h1 className="text-3xl font-black text-gray-900">Admin Command Center</h1>
+            <p className="text-gray-500 font-medium">Review and verify the Rwanda talent pipeline</p>
+         </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+        <div className="lg:col-span-1">
+          <div className="bg-white rounded-3xl border border-gray-200 shadow-sm p-6">
+             <h2 className="text-lg font-black mb-4 flex items-center justify-between">
+                Pending Reviews
+                <span className="text-xs bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full">{pendingUsers.length}</span>
+             </h2>
+             <div className="space-y-3">
+                {pendingUsers.length === 0 ? (
+                  <p className="text-gray-400 text-sm italic">Queue clear.</p>
+                ) : (
+                  pendingUsers.map(u => (
+                    <button 
+                      key={u.uid}
+                      onClick={() => setReviewingUser(u)}
+                      className={`w-full flex items-center justify-between p-4 rounded-2xl transition border-2 ${reviewingUser?.uid === u.uid ? 'border-blue-600 bg-blue-50' : 'border-transparent bg-gray-50 hover:bg-white hover:border-gray-200'}`}
+                    >
+                       <div className="text-left">
+                          <p className="font-bold text-sm">{u.name}</p>
+                          <p className="text-[10px] text-gray-500 uppercase">{u.profile?.major}</p>
+                       </div>
+                       <Badge label={u.profile?.aiGrade || ''} variant="blue" />
+                    </button>
+                  ))
+                )}
+             </div>
+          </div>
+        </div>
+
+        <div className="lg:col-span-2">
+           {reviewingUser ? (
+             <div className="bg-white rounded-3xl border border-gray-200 shadow-sm p-8 animate-in fade-in slide-in-from-right-4">
+                <div className="flex justify-between items-start mb-8">
+                   <div>
+                      <h2 className="text-2xl font-black">{reviewingUser.name}</h2>
+                      <p className="text-gray-500">{reviewingUser.profile?.university} • {reviewingUser.profile?.major}</p>
+                   </div>
+                   <div className="text-right">
+                      <p className="text-xs font-bold text-gray-400 uppercase">AI Grade</p>
+                      <p className="text-3xl font-black text-blue-600">{reviewingUser.profile?.aiGrade}</p>
+                   </div>
+                </div>
+
+                <div className="bg-black aspect-video rounded-3xl mb-8 flex items-center justify-center text-white/40 flex-col gap-4 group cursor-pointer relative overflow-hidden">
+                   <div className="absolute inset-0 bg-gradient-to-t from-black/80 to-transparent flex items-end p-6">
+                      <p className="text-white font-bold text-sm">Verification Tape #1: Academic Core</p>
+                   </div>
+                   <Play className="w-16 h-16 group-hover:scale-110 transition" />
+                   <span className="font-bold uppercase tracking-widest text-xs">Simulated Playback</span>
+                </div>
+
+                <div className="space-y-6 mb-10">
+                   <div className="p-6 bg-blue-50 rounded-2xl border border-blue-100">
+                      <p className="text-xs font-bold text-blue-600 uppercase mb-2">AI Diagnostic Summary</p>
+                      <p className="text-blue-900 text-sm leading-relaxed italic">"{reviewingUser.profile?.interviewFeedback}"</p>
+                   </div>
+                   
+                   <div className="grid grid-cols-2 gap-4">
+                      <div className="p-4 bg-gray-50 rounded-xl">
+                         <p className="text-[10px] font-bold text-gray-400 uppercase">Fluency Score</p>
+                         <p className="text-lg font-black">{reviewingUser.profile?.interviewScore}%</p>
+                      </div>
+                      <div className="p-4 bg-gray-50 rounded-xl">
+                         <p className="text-[10px] font-bold text-gray-400 uppercase">Recorded On</p>
+                         <p className="text-lg font-black">Today</p>
+                      </div>
+                   </div>
+                </div>
+
+                <div className="flex gap-4">
+                   <button onClick={() => handleVerify('rejected')} className="flex-1 py-4 bg-red-50 text-red-600 font-bold rounded-2xl hover:bg-red-100 transition">Decline Profile</button>
+                   <button onClick={() => handleVerify('verified')} className="flex-1 py-4 bg-blue-600 text-white font-bold rounded-2xl shadow-xl shadow-blue-600/20 hover:bg-blue-700 transition">Approve for SME Match</button>
+                </div>
+             </div>
+           ) : (
+             <div className="bg-white rounded-3xl border-2 border-dashed border-gray-200 h-full flex flex-col items-center justify-center p-20 text-center">
+                <ShieldCheck className="w-16 h-16 text-gray-300 mb-4" />
+                <h3 className="text-xl font-bold text-gray-400">Select a Candidate</h3>
+                <p className="text-gray-400 text-sm">Pick a profile from the left to start the manual verification audit.</p>
+             </div>
+           )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// --- Other Components ---
 
 const Navbar: React.FC = () => {
   const context = React.useContext(AppContext);
-  const [isOpen, setIsOpen] = useState(false);
-
   if (!context) return null;
   const { currentUser, setView, setCurrentUser } = context;
 
@@ -60,514 +517,50 @@ const Navbar: React.FC = () => {
 
   return (
     <nav className="sticky top-0 z-50 bg-white border-b border-gray-200 shadow-sm">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="flex justify-between h-16">
-          <div className="flex items-center cursor-pointer" onClick={() => setView('landing')}>
-            <div className="flex-shrink-0 flex items-center gap-2">
-              <div className="bg-blue-600 p-1.5 rounded-lg">
-                <Briefcase className="w-6 h-6 text-white" />
-              </div>
-              <span className="text-xl font-bold text-blue-900 tracking-tight">JobConnect <span className="text-green-600">Rwanda</span></span>
-            </div>
+      <div className="max-w-7xl mx-auto px-4 h-16 flex justify-between items-center">
+        <div className="flex items-center gap-2 cursor-pointer" onClick={() => setView('landing')}>
+          <div className="bg-blue-600 p-1.5 rounded-lg text-white">
+            <Briefcase className="w-6 h-6" />
           </div>
-          
-          <div className="hidden sm:ml-6 sm:flex sm:items-center space-x-4">
-            {currentUser ? (
-              <>
-                <button onClick={() => setView('dashboard')} className="text-gray-600 hover:text-blue-600 px-3 py-2 text-sm font-medium">Dashboard</button>
-                {currentUser.role === 'admin' && (
-                  <button onClick={() => setView('admin')} className="text-gray-600 hover:text-blue-600 px-3 py-2 text-sm font-medium">Verification Center</button>
-                )}
-                <div className="flex items-center gap-3 pl-4 border-l border-gray-200">
-                  <div className="text-right">
-                    <p className="text-xs font-semibold text-gray-900">{currentUser.name}</p>
-                    <p className="text-[10px] text-gray-500 capitalize">{currentUser.role}</p>
-                  </div>
-                  <button onClick={handleLogout} className="p-2 text-gray-400 hover:text-red-500">
-                    <LogOut className="w-5 h-5" />
-                  </button>
-                </div>
-              </>
-            ) : (
-              <>
-                <button onClick={() => setView('login')} className="text-gray-600 hover:text-blue-600 px-3 py-2 text-sm font-medium">Login</button>
-                <button onClick={() => setView('signup')} className="bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-semibold hover:bg-blue-700 transition">Join Platform</button>
-              </>
-            )}
-          </div>
-
-          <div className="flex items-center sm:hidden">
-            <button onClick={() => setIsOpen(!isOpen)} className="text-gray-500 hover:text-gray-600">
-              {isOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
-            </button>
-          </div>
+          <span className="text-xl font-black text-blue-900">JobConnect <span className="text-green-600">Rwanda</span></span>
         </div>
-      </div>
-      
-      {/* Mobile Menu */}
-      {isOpen && (
-        <div className="sm:hidden bg-white border-b border-gray-100 p-4 space-y-2">
+        
+        <div className="flex items-center gap-4">
           {currentUser ? (
-             <>
-                <button onClick={() => { setView('dashboard'); setIsOpen(false); }} className="block w-full text-left px-3 py-2 text-base font-medium text-gray-700">Dashboard</button>
-                <button onClick={() => { handleLogout(); setIsOpen(false); }} className="block w-full text-left px-3 py-2 text-base font-medium text-red-600">Logout</button>
-             </>
+            <>
+              <div className="hidden sm:block text-right">
+                <p className="text-xs font-bold text-gray-900">{currentUser.name}</p>
+                <p className="text-[10px] text-gray-500 uppercase">{currentUser.role}</p>
+              </div>
+              <button onClick={handleLogout} className="p-2 text-gray-400 hover:text-red-600"><LogOut className="w-5 h-5" /></button>
+            </>
           ) : (
             <>
-              <button onClick={() => { setView('login'); setIsOpen(false); }} className="block w-full text-left px-3 py-2 text-base font-medium text-gray-700">Login</button>
-              <button onClick={() => { setView('signup'); setIsOpen(false); }} className="block w-full text-left px-3 py-2 text-base font-medium text-blue-600">Join Platform</button>
+              <button onClick={() => setView('login')} className="text-sm font-bold text-gray-600">Login</button>
+              <button onClick={() => setView('signup')} className="bg-blue-600 text-white px-4 py-2 rounded-xl text-sm font-bold">Join</button>
             </>
           )}
         </div>
-      )}
+      </div>
     </nav>
   );
 };
 
-// --- Pages ---
-
 const LandingPage: React.FC = () => {
   const context = React.useContext(AppContext);
   if (!context) return null;
-  const { setView } = context;
-
   return (
-    <div className="animate-in fade-in duration-500">
-      {/* Hero Section */}
-      <div className="relative bg-white overflow-hidden">
-        <div className="max-w-7xl mx-auto">
-          <div className="relative z-10 pb-8 bg-white sm:pb-16 md:pb-20 lg:max-w-2xl lg:w-full lg:pb-28 xl:pb-32">
-            <main className="mt-10 mx-auto max-w-7xl px-4 sm:mt-12 sm:px-6 md:mt-16 lg:mt-20 lg:px-8 xl:mt-28">
-              <div className="sm:text-center lg:text-left">
-                <h1 className="text-4xl tracking-tight font-extrabold text-gray-900 sm:text-5xl md:text-6xl">
-                  <span className="block xl:inline">The Trusted Gateway to</span>{' '}
-                  <span className="block text-blue-600 xl:inline">Rwandan Talent</span>
-                </h1>
-                <p className="mt-3 text-base text-gray-500 sm:mt-5 sm:text-lg sm:max-w-xl sm:mx-auto md:mt-5 md:text-xl lg:mx-0">
-                  Connecting Kigali's top university graduates with verified SME opportunities. We don't just share CVs; we provide verified talent pipelines.
-                </p>
-                <div className="mt-5 sm:mt-8 sm:flex sm:justify-center lg:justify-start gap-4">
-                  <div className="rounded-md shadow">
-                    <button 
-                      onClick={() => setView('signup')}
-                      className="w-full flex items-center justify-center px-8 py-3 border border-transparent text-base font-medium rounded-md text-white bg-blue-600 hover:bg-blue-700 md:py-4 md:text-lg md:px-10"
-                    >
-                      I am a Student
-                    </button>
-                  </div>
-                  <div className="mt-3 sm:mt-0 sm:ml-3">
-                    <button 
-                      onClick={() => setView('signup')}
-                      className="w-full flex items-center justify-center px-8 py-3 border border-transparent text-base font-medium rounded-md text-blue-700 bg-blue-100 hover:bg-blue-200 md:py-4 md:text-lg md:px-10"
-                    >
-                      I am a Business
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </main>
-          </div>
+    <div className="bg-white">
+      <div className="max-w-4xl mx-auto py-32 text-center px-4">
+        <Badge label="National Verified Pipeline" variant="blue" />
+        <h1 className="text-6xl font-black tracking-tight text-gray-900 mt-6 mb-8">
+          The Future of Rwanda's <span className="text-blue-600">Talent Economy.</span>
+        </h1>
+        <p className="text-xl text-gray-600 mb-10 max-w-2xl mx-auto">Connecting top university graduates with growing SMEs through AI-assisted verification and rigorous human audit.</p>
+        <div className="flex justify-center gap-4">
+          <button onClick={() => context.setView('signup')} className="bg-blue-600 text-white px-10 py-5 rounded-2xl font-black shadow-2xl hover:bg-blue-700 transition transform hover:-translate-y-1">Start Verification</button>
+          <button onClick={() => context.setView('login')} className="bg-gray-100 text-gray-900 px-10 py-5 rounded-2xl font-black hover:bg-gray-200 transition">SME Portal</button>
         </div>
-        <div className="lg:absolute lg:inset-y-0 lg:right-0 lg:w-1/2">
-          <img 
-            className="h-56 w-full object-cover sm:h-72 md:h-96 lg:w-full lg:h-full" 
-            src="https://picsum.photos/seed/kigali/800/600" 
-            alt="Business professionals in Rwanda" 
-          />
-        </div>
-      </div>
-
-      {/* Partner Section */}
-      <div className="bg-gray-50 py-12">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <p className="text-center text-sm font-semibold uppercase text-gray-500 tracking-wide">
-            In collaboration with
-          </p>
-          <div className="mt-6 grid grid-cols-2 gap-8 md:grid-cols-4 lg:grid-cols-4 items-center justify-center opacity-70 grayscale">
-            <div className="flex justify-center text-xl font-bold text-gray-400">IGA Rwanda</div>
-            <div className="flex justify-center text-xl font-bold text-gray-400">UR</div>
-            <div className="flex justify-center text-xl font-bold text-gray-400">RDB</div>
-            <div className="flex justify-center text-xl font-bold text-gray-400">Kigali Tech</div>
-          </div>
-        </div>
-      </div>
-
-      {/* Features */}
-      <div className="py-20 bg-white">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="text-center mb-16">
-            <h2 className="text-3xl font-bold text-gray-900">Why JobConnect?</h2>
-            <p className="mt-4 text-gray-500">Built for the unique needs of the Rwandan job market.</p>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-12">
-            {[
-              { icon: ShieldCheck, title: "Verified Skills", desc: "No more fake CVs. Every student badge is manually verified by our team and IGA partners." },
-              { icon: Users, title: "Curated Pipeline", desc: "SMEs get a shortlist of verified candidates based on specific degree and skill requirements." },
-              { icon: TrendingUp, title: "Career Growth", desc: "Digital portfolios that grow with the student, from university projects to first full-time roles." }
-            ].map((f, i) => (
-              <div key={i} className="flex flex-col items-center text-center p-6 rounded-xl border border-gray-100 hover:border-blue-100 hover:bg-blue-50/30 transition-all">
-                <f.icon className="w-12 h-12 text-blue-600 mb-4" />
-                <h3 className="text-xl font-semibold mb-2">{f.title}</h3>
-                <p className="text-gray-500 leading-relaxed">{f.desc}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-};
-
-const StudentDashboard: React.FC = () => {
-  const context = React.useContext(AppContext);
-  if (!context) return null;
-  const { currentUser, jobs, applications, setApplications } = context;
-
-  const handleApply = (jobId: string) => {
-    const newApp: Application = {
-      id: Math.random().toString(36).substr(2, 9),
-      jobId,
-      studentId: currentUser?.uid || '',
-      status: 'applied',
-      appliedAt: new Date().toISOString()
-    };
-    setApplications([...applications, newApp]);
-    alert("Application sent successfully!");
-  };
-
-  const isApplied = (jobId: string) => applications.some(a => a.jobId === jobId && a.studentId === currentUser?.uid);
-
-  return (
-    <div className="max-w-6xl mx-auto px-4 py-8">
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-        
-        {/* Profile Sidebar */}
-        <div className="lg:col-span-1 space-y-6">
-          <div className="bg-white p-6 rounded-2xl border border-gray-200 shadow-sm">
-            <div className="flex flex-col items-center">
-              <div className="w-24 h-24 bg-blue-100 rounded-full flex items-center justify-center mb-4">
-                <Users className="w-12 h-12 text-blue-600" />
-              </div>
-              <h2 className="text-xl font-bold text-gray-900">{currentUser?.name}</h2>
-              <div className="mt-1">
-                {currentUser?.isVerified ? (
-                  <Badge label="Verified Graduate" verified />
-                ) : (
-                  <Badge label="Verification Pending" />
-                )}
-              </div>
-              <p className="mt-4 text-center text-gray-500 text-sm">{currentUser?.profile?.bio}</p>
-            </div>
-            
-            <div className="mt-8 pt-8 border-t border-gray-100 space-y-4">
-              <div>
-                <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">Education</h3>
-                <p className="text-sm font-semibold">{currentUser?.profile?.university}</p>
-                <p className="text-xs text-gray-500">{currentUser?.profile?.degree}, {currentUser?.profile?.gradYear}</p>
-              </div>
-              <div>
-                <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">Verified Badges</h3>
-                <div className="flex flex-wrap gap-2">
-                  {currentUser?.profile?.skills.map(skill => (
-                    <Badge key={skill} label={skill} />
-                  ))}
-                </div>
-              </div>
-              {currentUser?.profile?.videoIntroUrl && (
-                <div className="bg-blue-50 p-3 rounded-lg flex items-center gap-2">
-                  <Sparkles className="w-4 h-4 text-blue-600" />
-                  <a href={currentUser.profile.videoIntroUrl} target="_blank" className="text-sm text-blue-700 font-medium">Watch Intro Video</a>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Job Feed */}
-        <div className="lg:col-span-2 space-y-6">
-          <div className="flex items-center justify-between mb-2">
-            <h2 className="text-2xl font-bold text-gray-900">Recommended for You</h2>
-            <div className="flex items-center gap-2 text-sm text-gray-500">
-              <Clock className="w-4 h-4" />
-              Recent Postings
-            </div>
-          </div>
-
-          <div className="space-y-4">
-            {jobs.map(job => (
-              <div key={job.id} className="bg-white p-6 rounded-2xl border border-gray-200 shadow-sm hover:shadow-md transition">
-                <div className="flex justify-between items-start">
-                  <div>
-                    <h3 className="text-lg font-bold text-gray-900">{job.title}</h3>
-                    <p className="text-sm text-blue-600 font-medium mb-2">{job.companyName}</p>
-                    <div className="flex items-center gap-4 text-xs text-gray-500">
-                      <div className="flex items-center gap-1">
-                        <MapPin className="w-3 h-3" />
-                        {job.location}
-                      </div>
-                      <div className="flex items-center gap-1">
-                        <Briefcase className="w-3 h-3" />
-                        {job.type}
-                      </div>
-                      <div className="text-green-600 font-semibold">{job.salary}</div>
-                    </div>
-                  </div>
-                  <button 
-                    disabled={isApplied(job.id)}
-                    onClick={() => handleApply(job.id)}
-                    className={`px-4 py-2 rounded-lg text-sm font-semibold transition ${
-                      isApplied(job.id) 
-                        ? 'bg-gray-100 text-gray-400 cursor-not-allowed' 
-                        : 'bg-blue-600 text-white hover:bg-blue-700'
-                    }`}
-                  >
-                    {isApplied(job.id) ? 'Applied' : 'One-Click Apply'}
-                  </button>
-                </div>
-                <p className="mt-4 text-sm text-gray-600 line-clamp-2">{job.description}</p>
-                <div className="mt-4 flex flex-wrap gap-2">
-                  {job.tags.map(tag => (
-                    <span key={tag} className="bg-gray-100 text-gray-600 px-2 py-0.5 rounded text-[10px] uppercase font-bold">{tag}</span>
-                  ))}
-                </div>
-              </div>
-            ))}
-            
-            <button className="w-full py-4 text-gray-400 font-medium text-sm hover:text-blue-600 border-2 border-dashed border-gray-200 rounded-2xl transition">
-              Load More Positions
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-};
-
-const SMEPortal: React.FC = () => {
-  const context = React.useContext(AppContext);
-  if (!context) return null;
-  const { currentUser, users, setJobs, jobs, applications, setApplications } = context;
-  const [showPostJob, setShowPostJob] = useState(false);
-  const [filterVerified, setFilterVerified] = useState(true);
-
-  const students = users.filter(u => u.role === 'student' && (!filterVerified || u.isVerified));
-
-  const handleCreateJob = (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    const formData = new FormData(e.currentTarget);
-    const newJob: Job = {
-      id: Math.random().toString(36).substr(2, 9),
-      employerId: currentUser?.uid || '',
-      companyName: currentUser?.companyDetails?.companyName || 'Unknown SME',
-      title: formData.get('title') as string,
-      type: 'Internship',
-      location: formData.get('location') as string,
-      salary: formData.get('salary') as string,
-      description: formData.get('description') as string,
-      postedAt: new Date().toISOString(),
-      tags: ['New']
-    };
-    setJobs([newJob, ...jobs]);
-    setShowPostJob(false);
-    alert("Job posted successfully!");
-  };
-
-  const handleShortlist = (appId: string) => {
-    setApplications(apps => apps.map(a => a.id === appId ? { ...a, status: 'shortlisted' } : a));
-  };
-
-  return (
-    <div className="max-w-6xl mx-auto px-4 py-8">
-      <div className="flex justify-between items-center mb-8">
-        <div>
-          <h1 className="text-3xl font-bold text-gray-900">SME Dashboard</h1>
-          <p className="text-gray-500">Welcome back, {currentUser?.companyDetails?.companyName}</p>
-        </div>
-        <button 
-          onClick={() => setShowPostJob(true)}
-          className="flex items-center gap-2 bg-blue-600 text-white px-5 py-2.5 rounded-xl font-semibold hover:bg-blue-700 shadow-sm transition"
-        >
-          <PlusCircle className="w-5 h-5" />
-          Post a New Role
-        </button>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-        {/* Candidates Search / Filter */}
-        <div className="lg:col-span-2 space-y-6">
-          <div className="bg-white p-6 rounded-2xl border border-gray-200 shadow-sm">
-            <div className="flex items-center justify-between mb-6">
-              <h2 className="text-xl font-bold">Discover Verified Talent</h2>
-              <label className="flex items-center gap-2 text-sm font-medium cursor-pointer">
-                <input 
-                  type="checkbox" 
-                  checked={filterVerified} 
-                  onChange={(e) => setFilterVerified(e.target.checked)}
-                  className="w-4 h-4 text-blue-600 rounded"
-                />
-                Verified Only
-              </label>
-            </div>
-            
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {students.map(student => (
-                <div key={student.uid} className="p-4 rounded-xl border border-gray-100 hover:border-blue-100 bg-gray-50/50">
-                  <div className="flex justify-between items-start mb-2">
-                    <h3 className="font-bold text-gray-900">{student.name}</h3>
-                    {student.isVerified && <CheckCircle2 className="w-4 h-4 text-green-500" />}
-                  </div>
-                  <p className="text-xs text-gray-500 mb-3">{student.profile?.degree} • {student.profile?.university}</p>
-                  <div className="flex flex-wrap gap-1 mb-4">
-                    {student.profile?.skills.slice(0, 3).map(s => (
-                      <span key={s} className="text-[10px] bg-white border border-gray-200 px-1.5 py-0.5 rounded">{s}</span>
-                    ))}
-                  </div>
-                  <button className="w-full py-2 text-xs font-bold text-blue-600 border border-blue-600 rounded-lg hover:bg-blue-50">
-                    View Full Portfolio
-                  </button>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* Recent Applications Sidebar */}
-        <div className="lg:col-span-1 space-y-6">
-          <div className="bg-white p-6 rounded-2xl border border-gray-200 shadow-sm">
-            <h2 className="text-xl font-bold mb-4">Active Applications</h2>
-            <div className="space-y-4">
-              {applications.filter(a => jobs.find(j => j.id === a.jobId)?.employerId === currentUser?.uid).length === 0 ? (
-                <p className="text-sm text-gray-500 text-center py-4">No applications received yet.</p>
-              ) : (
-                applications
-                  .filter(a => jobs.find(j => j.id === a.jobId)?.employerId === currentUser?.uid)
-                  .map(app => {
-                    const student = users.find(u => u.uid === app.studentId);
-                    const job = jobs.find(j => j.id === app.jobId);
-                    return (
-                      <div key={app.id} className="p-3 bg-gray-50 rounded-lg border border-gray-100">
-                        <div className="flex justify-between items-start mb-1">
-                          <p className="text-sm font-bold">{student?.name}</p>
-                          <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold uppercase ${
-                            app.status === 'shortlisted' ? 'bg-green-100 text-green-700' : 'bg-blue-100 text-blue-700'
-                          }`}>
-                            {app.status}
-                          </span>
-                        </div>
-                        <p className="text-[10px] text-gray-500 mb-2">Applied for: {job?.title}</p>
-                        {app.status === 'applied' && (
-                          <button 
-                            onClick={() => handleShortlist(app.id)}
-                            className="w-full py-1.5 bg-blue-600 text-white text-[10px] font-bold rounded hover:bg-blue-700"
-                          >
-                            Shortlist for Interview
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })
-              )}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Modal for Job Posting */}
-      {showPostJob && (
-        <div className="fixed inset-0 z-[100] bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-white w-full max-w-lg rounded-2xl overflow-hidden shadow-2xl animate-in zoom-in-95 duration-200">
-            <div className="px-6 py-4 border-b border-gray-100 flex justify-between items-center">
-              <h3 className="text-xl font-bold">New Internship Opportunity</h3>
-              <button onClick={() => setShowPostJob(false)} className="text-gray-400 hover:text-gray-600"><X /></button>
-            </div>
-            <form onSubmit={handleCreateJob} className="p-6 space-y-4">
-              <div>
-                <label className="block text-sm font-semibold mb-1">Role Title</label>
-                <input required name="title" placeholder="e.g. Accounting Intern" className="w-full px-4 py-2 rounded-lg border focus:ring-2 focus:ring-blue-500 outline-none" />
-              </div>
-              <div>
-                <label className="block text-sm font-semibold mb-1">Location</label>
-                <input required name="location" placeholder="e.g. Kigali, Nyarugenge" className="w-full px-4 py-2 rounded-lg border focus:ring-2 focus:ring-blue-500 outline-none" />
-              </div>
-              <div>
-                <label className="block text-sm font-semibold mb-1">Monthly Stipend (RWF)</label>
-                <input required name="salary" placeholder="e.g. 100,000" className="w-full px-4 py-2 rounded-lg border focus:ring-2 focus:ring-blue-500 outline-none" />
-              </div>
-              <div>
-                <label className="block text-sm font-semibold mb-1">Role Description</label>
-                <textarea required name="description" rows={3} placeholder="Key responsibilities..." className="w-full px-4 py-2 rounded-lg border focus:ring-2 focus:ring-blue-500 outline-none"></textarea>
-              </div>
-              <button type="submit" className="w-full py-3 bg-blue-600 text-white rounded-xl font-bold hover:bg-blue-700 transition">
-                Publish Opportunity
-              </button>
-            </form>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-};
-
-const AdminPortal: React.FC = () => {
-  const context = React.useContext(AppContext);
-  if (!context) return null;
-  const { users, setUsers } = context;
-
-  const toggleVerify = (uid: string) => {
-    setUsers(prev => prev.map(u => u.uid === uid ? { ...u, isVerified: !u.isVerified } : u));
-  };
-
-  const students = users.filter(u => u.role === 'student');
-
-  return (
-    <div className="max-w-4xl mx-auto px-4 py-12">
-      <div className="mb-8 flex items-center gap-3">
-        <ShieldCheck className="w-10 h-10 text-green-600" />
-        <div>
-          <h1 className="text-3xl font-bold">Verification Center</h1>
-          <p className="text-gray-500">Concierge review for new platform members</p>
-        </div>
-      </div>
-
-      <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden shadow-sm">
-        <table className="w-full text-left">
-          <thead className="bg-gray-50 border-b border-gray-200">
-            <tr>
-              <th className="px-6 py-4 text-xs font-bold text-gray-500 uppercase tracking-wider">Candidate</th>
-              <th className="px-6 py-4 text-xs font-bold text-gray-500 uppercase tracking-wider">Education</th>
-              <th className="px-6 py-4 text-xs font-bold text-gray-500 uppercase tracking-wider">Status</th>
-              <th className="px-6 py-4 text-xs font-bold text-gray-500 uppercase tracking-wider text-right">Action</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-gray-100">
-            {students.map(s => (
-              <tr key={s.uid} className="hover:bg-gray-50/50 transition">
-                <td className="px-6 py-4">
-                  <p className="font-bold text-sm">{s.name}</p>
-                  <p className="text-xs text-gray-400">{s.email}</p>
-                </td>
-                <td className="px-6 py-4 text-sm text-gray-500">
-                  {s.profile?.university}
-                </td>
-                <td className="px-6 py-4">
-                  <Badge label={s.isVerified ? "Verified" : "Pending"} verified={s.isVerified} />
-                </td>
-                <td className="px-6 py-4 text-right">
-                  <button 
-                    onClick={() => toggleVerify(s.uid)}
-                    className={`text-xs font-bold px-4 py-1.5 rounded-lg border transition ${
-                      s.isVerified 
-                        ? 'border-red-200 text-red-600 hover:bg-red-50' 
-                        : 'border-green-200 text-green-600 hover:bg-green-50'
-                    }`}
-                  >
-                    {s.isVerified ? 'Revoke Verification' : 'Verify Talent'}
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
       </div>
     </div>
   );
@@ -576,95 +569,145 @@ const AdminPortal: React.FC = () => {
 const AuthPage: React.FC<{ type: 'login' | 'signup' }> = ({ type }) => {
   const context = React.useContext(AppContext);
   if (!context) return null;
-  const { setView, setCurrentUser, users } = context;
+  const { setView, setCurrentUser, users, setUsers } = context;
 
   const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    const formData = new FormData(e.currentTarget);
-    const email = formData.get('email') as string;
-    const role = formData.get('role') as UserRole || 'student';
-
-    // Mock login logic: find user or create new
+    const fd = new FormData(e.currentTarget);
+    const email = fd.get('email') as string;
+    const role = fd.get('role') as UserRole || 'student';
+    
     let user = users.find(u => u.email === email);
     if (!user) {
       user = {
         uid: Math.random().toString(36).substr(2, 9),
         role,
-        name: email.split('@')[0],
+        name: email.split('@')[0].charAt(0).toUpperCase() + email.split('@')[0].slice(1),
         email,
         isVerified: false,
-        profile: role === 'student' ? {
-          university: 'University of Rwanda',
-          degree: 'Management',
-          skills: ['Communication', 'Kinyarwanda'],
-          bio: 'I am a new user on this platform.',
-          gradYear: 2024
-        } : undefined,
-        companyDetails: role === 'sme' ? {
-          companyName: 'New Enterprise Ltd',
-          sector: 'Retail',
-          location: 'Kigali',
-          description: 'A growing Rwandan business.'
-        } : undefined
+        profile: role === 'student' ? { university: '', degree: '', major: '', gpa: '', skills: [], bio: '', gradYear: 2024, isOnboarded: false, status: 'pending_verification' } : undefined,
+        companyDetails: role === 'sme' ? { companyName: 'New SME', sector: 'Tech', location: 'Kigali', description: '' } : undefined
       };
+      setUsers([...users, user]);
     }
-    
     setCurrentUser(user);
     setView('dashboard');
   };
 
   return (
-    <div className="max-w-md mx-auto py-16 px-4">
-      <div className="bg-white p-8 rounded-3xl border border-gray-200 shadow-xl">
-        <div className="text-center mb-8">
-          <div className="inline-flex items-center justify-center p-3 bg-blue-100 rounded-2xl text-blue-600 mb-4">
-            <LayoutDashboard className="w-8 h-8" />
-          </div>
-          <h2 className="text-2xl font-bold text-gray-900">{type === 'login' ? 'Welcome Back' : 'Join JobConnect'}</h2>
-          <p className="text-gray-500 mt-2">Connecting verified Rwandan talent with top SMEs.</p>
-        </div>
-
-        <form onSubmit={handleSubmit} className="space-y-5">
-          <div>
-            <label className="block text-sm font-semibold text-gray-700 mb-1">Email Address</label>
-            <input required name="email" type="email" placeholder="email@domain.rw" className="w-full px-4 py-2.5 rounded-xl border border-gray-200 focus:ring-2 focus:ring-blue-500 outline-none" />
-          </div>
-          
+    <div className="max-w-md mx-auto py-24 px-4">
+      <div className="bg-white p-10 rounded-3xl border border-gray-200 shadow-xl">
+        <h2 className="text-3xl font-black mb-6">{type === 'login' ? 'Welcome Back' : 'Create Account'}</h2>
+        <form onSubmit={handleSubmit} className="space-y-6">
+          <input required name="email" type="email" placeholder="Work/Academic Email" className="w-full p-4 bg-gray-50 rounded-xl" />
           {type === 'signup' && (
-            <div>
-              <label className="block text-sm font-semibold text-gray-700 mb-2">I am joining as a:</label>
-              <div className="grid grid-cols-2 gap-4">
-                <label className="relative border rounded-xl p-4 flex flex-col items-center cursor-pointer hover:bg-blue-50/50 has-[:checked]:border-blue-500 has-[:checked]:bg-blue-50">
-                  <input type="radio" name="role" value="student" className="hidden" defaultChecked />
-                  <Users className="w-6 h-6 mb-1 text-gray-400 group-checked:text-blue-600" />
-                  <span className="text-xs font-bold">Student</span>
-                </label>
-                <label className="relative border rounded-xl p-4 flex flex-col items-center cursor-pointer hover:bg-blue-50/50 has-[:checked]:border-blue-500 has-[:checked]:bg-blue-50">
-                  <input type="radio" name="role" value="sme" className="hidden" />
-                  <Briefcase className="w-6 h-6 mb-1 text-gray-400" />
-                  <span className="text-xs font-bold">Business</span>
-                </label>
-              </div>
-            </div>
+            <select name="role" className="w-full p-4 bg-gray-50 rounded-xl">
+              <option value="student">Graduate</option>
+              <option value="sme">Business Employer</option>
+              <option value="admin">System Auditor (Admin)</option>
+            </select>
           )}
-
-          <button type="submit" className="w-full py-3 bg-blue-600 text-white rounded-xl font-bold hover:bg-blue-700 shadow-lg shadow-blue-600/20 transition">
-            {type === 'login' ? 'Sign In' : 'Create My Account'}
-          </button>
+          <button className="w-full py-4 bg-blue-600 text-white font-bold rounded-xl shadow-lg">Continue</button>
         </form>
-
-        <p className="mt-8 text-center text-sm text-gray-500">
-          {type === 'login' ? "Don't have an account?" : "Already have an account?"}{' '}
-          <button onClick={() => setView(type === 'login' ? 'signup' : 'login')} className="text-blue-600 font-bold hover:underline">
-            {type === 'login' ? 'Sign Up' : 'Log In'}
-          </button>
-        </p>
+        <button onClick={() => setView(type === 'login' ? 'signup' : 'login')} className="mt-6 w-full text-blue-600 font-bold text-sm">
+          {type === 'login' ? 'New here? Join the pipeline' : 'Already registered? Log in'}
+        </button>
       </div>
     </div>
   );
 };
 
-// --- Main App Logic ---
+// --- Portals ---
+
+const StudentDashboard: React.FC = () => {
+  const context = React.useContext(AppContext);
+  if (!context || !context.currentUser) return null;
+  const { currentUser, jobs, applications, setApplications } = context;
+
+  if (!currentUser.profile?.isOnboarded) return <StudentAssessment />;
+
+  return (
+    <div className="max-w-6xl mx-auto py-12 px-4">
+       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+          <div className="lg:col-span-1 space-y-6">
+             <div className="bg-white p-8 rounded-3xl border border-gray-200 shadow-sm">
+                <div className="flex flex-col items-center">
+                   <div className="w-24 h-24 bg-blue-100 rounded-full flex items-center justify-center mb-4 border-4 border-white shadow-lg text-3xl font-black text-blue-600">
+                      {currentUser.profile?.aiGrade}
+                   </div>
+                   <h2 className="text-xl font-black">{currentUser.name}</h2>
+                   <div className="mt-2">
+                      <Badge 
+                        label={currentUser.profile?.status?.replace('_', ' ') || ''} 
+                        variant={currentUser.profile?.status === 'verified' ? 'green' : currentUser.profile?.status === 'rejected' ? 'red' : 'amber'} 
+                      />
+                   </div>
+                </div>
+                <div className="mt-8 pt-8 border-t border-gray-100 space-y-4">
+                   <div className="flex justify-between text-xs font-bold uppercase text-gray-400">
+                      <span>Interview Depth</span>
+                      <span className="text-gray-900">{currentUser.profile?.interviewScore}%</span>
+                   </div>
+                   <div className="w-full h-2 bg-gray-100 rounded-full overflow-hidden">
+                      <div className="h-full bg-blue-600 transition-all duration-1000" style={{ width: `${currentUser.profile?.interviewScore}%` }} />
+                   </div>
+                </div>
+             </div>
+          </div>
+          <div className="lg:col-span-2 space-y-6">
+             <h2 className="text-2xl font-black">Verified SME Opportunities</h2>
+             {jobs.map(job => (
+                <div key={job.id} className="bg-white p-6 rounded-3xl border border-gray-200 shadow-sm flex justify-between items-center group hover:border-blue-300 transition">
+                   <div>
+                      <h3 className="text-lg font-bold group-hover:text-blue-600 transition">{job.title}</h3>
+                      <p className="text-sm text-gray-500">{job.companyName} • {job.location}</p>
+                   </div>
+                   <button className="bg-gray-900 text-white px-6 py-2 rounded-xl text-sm font-bold">Apply</button>
+                </div>
+             ))}
+          </div>
+       </div>
+    </div>
+  );
+};
+
+const SMEPortal: React.FC = () => {
+  const context = React.useContext(AppContext);
+  if (!context || !context.currentUser) return null;
+  const { currentUser, users } = context;
+
+  const verifiedStudents = users.filter(u => u.role === 'student' && u.profile?.status === 'verified');
+
+  return (
+    <div className="max-w-6xl mx-auto py-12 px-4">
+       <div className="flex justify-between items-center mb-10">
+          <h1 className="text-3xl font-black">Employer Dashboard</h1>
+          <button className="bg-blue-600 text-white px-8 py-3 rounded-2xl font-bold">Post New Role</button>
+       </div>
+       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+          <div className="lg:col-span-2 space-y-6">
+             <h2 className="text-xl font-black">Verified Talent Pool ({verifiedStudents.length})</h2>
+             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {verifiedStudents.map(s => (
+                   <div key={s.uid} className="bg-white p-6 rounded-3xl border border-gray-200 hover:shadow-lg transition">
+                      <div className="flex items-center gap-4 mb-4">
+                         <div className="w-12 h-12 bg-blue-100 rounded-full flex items-center justify-center font-black text-blue-600">{s.profile?.aiGrade}</div>
+                         <div>
+                            <p className="font-bold">{s.name}</p>
+                            <p className="text-[10px] text-gray-400 uppercase">{s.profile?.major}</p>
+                         </div>
+                      </div>
+                      <button className="w-full py-2 bg-gray-50 text-gray-600 text-xs font-bold rounded-xl hover:bg-blue-600 hover:text-white transition">Full Portfolio</button>
+                   </div>
+                ))}
+             </div>
+          </div>
+       </div>
+    </div>
+  );
+};
+
+// --- Main App ---
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -674,54 +717,30 @@ export default function App() {
   const [view, setView] = useState<string>('landing');
 
   const contextValue = useMemo(() => ({
-    currentUser,
-    setCurrentUser,
-    users,
-    setUsers,
-    jobs,
-    setJobs,
-    applications,
-    setApplications,
-    view,
-    setView
+    currentUser, setCurrentUser, users, setUsers, jobs, setJobs, applications, setApplications, view, setView
   }), [currentUser, users, jobs, applications, view]);
 
-  const renderView = () => {
+  const renderContent = () => {
     if (view === 'login') return <AuthPage type="login" />;
     if (view === 'signup') return <AuthPage type="signup" />;
     if (view === 'landing') return <LandingPage />;
-    if (view === 'admin') return <AdminPortal />;
-    
-    // Auth-protected views
     if (!currentUser) return <AuthPage type="login" />;
     
-    if (view === 'dashboard' || view === 'profile') {
-      if (currentUser.role === 'student') return <StudentDashboard />;
-      if (currentUser.role === 'sme') return <SMEPortal />;
-      if (currentUser.role === 'admin') return <AdminPortal />;
-    }
-    
+    if (currentUser.role === 'admin') return <AdminDashboard />;
+    if (currentUser.role === 'student') return <StudentDashboard />;
+    if (currentUser.role === 'sme') return <SMEPortal />;
     return <LandingPage />;
   };
 
   return (
     <AppContext.Provider value={contextValue}>
-      <div className="min-h-screen bg-gray-50 flex flex-col">
+      <div className="min-h-screen bg-gray-50 flex flex-col font-sans selection:bg-blue-100 selection:text-blue-900">
         <Navbar />
         <main className="flex-grow">
-          {renderView()}
+          {renderContent()}
         </main>
-        
-        <footer className="bg-white border-t border-gray-200 py-8">
-          <div className="max-w-7xl mx-auto px-4 flex flex-col md:flex-row justify-between items-center text-sm text-gray-500 gap-4">
-            <p>© 2023 JobConnect Rwanda. All rights reserved.</p>
-            <div className="flex gap-6">
-              <a href="#" className="hover:text-blue-600">Privacy Policy</a>
-              <a href="#" className="hover:text-blue-600">Terms of Service</a>
-              <a href="#" className="hover:text-blue-600">Support</a>
-            </div>
-            <p className="font-bold text-blue-900">Partner of <span className="text-green-600">IGA Rwanda</span></p>
-          </div>
+        <footer className="bg-white border-t border-gray-200 py-12 px-4 text-center">
+           <p className="text-xs text-gray-400 font-bold uppercase tracking-widest">JobConnect Rwanda • Verified Pipeline</p>
         </footer>
       </div>
     </AppContext.Provider>
