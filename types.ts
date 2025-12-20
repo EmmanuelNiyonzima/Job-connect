@@ -7,6 +7,16 @@ export interface InterviewRecording {
   timestamp: string;
 }
 
+export interface Notification {
+  id: string;
+  recipientId: string;
+  title: string;
+  message: string;
+  timestamp: string;
+  isRead: boolean;
+  type: 'match' | 'system';
+}
+
 export interface StudentProfile {
   university: string;
   degree: string;
